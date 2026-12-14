@@ -399,6 +399,8 @@ export default function App() {
 
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
+        let receivedAnyText = false;
+        let receivedError = false;
 
         while (true) {
           const { value, done } = await reader.read();
@@ -423,6 +425,7 @@ export default function App() {
                 };
 
                 if (data.error) {
+                  receivedError = true;
                   updateAssistantMessage((msg) => ({
                     ...msg,
                     error: data.error,
@@ -431,6 +434,7 @@ export default function App() {
                 }
 
                 if (data.text) {
+                  receivedAnyText = true;
                   updateAssistantMessage((msg) => ({
                     ...msg,
                     content: msg.content + data.text,
@@ -441,6 +445,13 @@ export default function App() {
               }
             }
           }
+        }
+
+        if (!receivedAnyText && !receivedError) {
+          updateAssistantMessage((msg) => ({
+            ...msg,
+            error: 'No response was received. Please click Try again.',
+          }));
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
@@ -717,7 +728,34 @@ export default function App() {
         .filter((m) => m.content.trim().length > 0)
         .map((m) => ({ role: m.role, content: m.content }));
 
-      void streamAssistantReply(targetChatId, historyForApi, freshAssistant.id);
+      const lastUserMessage = [...prefixMessages]
+        .reverse()
+        .find((m) => m.role === 'user');
+      const recoveredAttachments: MessageAttachment[] = (
+        lastUserMessage?.attachments ?? []
+      )
+        .filter((a) => Boolean(a.previewDataUrl))
+        .map((a) => {
+          const parts = (a.previewDataUrl ?? '').split(',');
+          const dataBase64 = parts[1] ?? '';
+          return {
+            id: a.id,
+            name: a.name,
+            mimeType: a.mimeType,
+            dataBase64,
+            sizeBytes: Math.round((dataBase64.length * 3) / 4),
+          };
+        })
+        .filter((a) => a.dataBase64.length > 0);
+
+      void streamAssistantReply(
+        targetChatId,
+        historyForApi,
+        freshAssistant.id,
+        recoveredAttachments.length > 0
+          ? { attachedFiles: recoveredAttachments }
+          : undefined
+      );
     },
     [activeChat, quickMode, streamAssistantReply, streamingChatId]
   );

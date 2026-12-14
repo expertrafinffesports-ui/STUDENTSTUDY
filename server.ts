@@ -292,7 +292,7 @@ async function startServer() {
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({
+      res.status(500).json({
         error: 'Gemini API key is not configured yet. Please add it in Settings > Secrets and try again.',
       });
       return;
@@ -367,6 +367,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders();
     res.write(': connected\n\n');
 
@@ -466,7 +467,7 @@ async function startServer() {
 
     const ttsAi = getTtsClient();
     if (!ttsAi) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -509,7 +510,7 @@ async function startServer() {
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (!base64Audio) {
-        res.status(502).json({ error: 'Audio generation returned empty data.' });
+        res.status(500).json({ error: 'Audio generation returned empty data.' });
         return;
       }
 
@@ -533,7 +534,7 @@ async function startServer() {
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -578,7 +579,7 @@ async function startServer() {
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -794,7 +795,7 @@ Student Answer: ${q.userAnswer.trim() || '(No answer provided)'}`
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -894,7 +895,7 @@ Student Answer: ${q.userAnswer.trim() || '(No answer provided)'}`
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -983,7 +984,7 @@ Rules:
 
     const ai = getAiClient();
     if (!ai) {
-      res.status(503).json({ error: 'Gemini API key is not configured.' });
+      res.status(500).json({ error: 'Gemini API key is not configured.' });
       return;
     }
 
@@ -1064,7 +1065,7 @@ OTHERWISE — GENERATE EDUCATIONAL VISUAL:
 
       const cleanSvg = sanitizeSvgMarkup(parsed.svgMarkup ?? '');
       if (!cleanSvg) {
-        res.status(502).json({
+        res.status(500).json({
           error: 'Could not generate a clean visual for that prompt. Try phrasing it as a topic or concept.',
         });
         return;
@@ -1105,12 +1106,34 @@ OTHERWISE — GENERATE EDUCATIONAL VISUAL:
   );
 
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddleware:
+      | ((req: Request, res: Response, next: NextFunction) => void)
+      | null = null;
+
+    const viteReady = import('vite')
+      .then(({ createServer: createViteServer }) =>
+        createViteServer({
+          server: { middlewareMode: true },
+          appType: 'spa',
+        })
+      )
+      .then((vite) => {
+        viteMiddleware = vite.middlewares;
+      })
+      .catch((err) => {
+        console.error('Vite middleware initialization failed:', err);
+      });
+
+    app.use(async (req: Request, res: Response, next: NextFunction) => {
+      if (!viteMiddleware) {
+        await viteReady;
+      }
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+      } else {
+        next();
+      }
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

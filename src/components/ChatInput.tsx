@@ -141,7 +141,17 @@ export function ChatInput({
     const chosen = Array.from(files).slice(0, remainingSlots);
 
     for (const file of chosen) {
-      if (!file.type.startsWith('image/') && file.type !== 'application/pdf') {
+      let resolvedType = file.type;
+      if (!resolvedType || resolvedType === 'application/octet-stream') {
+        const lowerName = file.name.toLowerCase();
+        if (lowerName.endsWith('.pdf')) resolvedType = 'application/pdf';
+        else if (lowerName.endsWith('.png')) resolvedType = 'image/png';
+        else if (lowerName.endsWith('.webp')) resolvedType = 'image/webp';
+        else if (lowerName.endsWith('.gif')) resolvedType = 'image/gif';
+        else if (/\.(jpe?g|heic|heif)$/i.test(lowerName)) resolvedType = 'image/jpeg';
+      }
+
+      if (!resolvedType.startsWith('image/') && resolvedType !== 'application/pdf') {
         setInputError('Only images (PNG/JPG/WebP) and PDF files are supported.');
         continue;
       }
@@ -151,7 +161,7 @@ export function ChatInput({
       }
 
       try {
-        if (file.type.startsWith('image/')) {
+        if (resolvedType.startsWith('image/')) {
           const compressed = await compressImageToBase64(file);
           onAddAttachment({
             id: createId(),
