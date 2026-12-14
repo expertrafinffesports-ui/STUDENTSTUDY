@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, type GenerateContentResponse } from '@google/genai';
@@ -191,6 +191,59 @@ function sanitizeSvgMarkup(svg: string): string {
     .replace(/javascript:/gi, '');
 }
 
+type GenerateParams = Omit<
+  Parameters<GoogleGenAI['models']['generateContent']>[0],
+  'model'
+>;
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  params: GenerateParams,
+  primaryModel = 'gemini-4-hydrogen'
+): Promise<GenerateContentResponse> {
+  try {
+    return await withTimeout(
+      ai.models.generateContent({ ...params, model: primaryModel }),
+      12000,
+      primaryModel
+    );
+  } catch (err) {
+    if (primaryModel !== 'gemini-3.5-flash-lite') {
+      console.warn(
+        `Model ${primaryModel} unavailable or slow, falling back to gemini-3.5-flash-lite:`,
+        err instanceof Error ? err.message : err
+      );
+      return await ai.models.generateContent({
+        ...params,
+        model: 'gemini-3.5-flash-lite',
+      });
+    }
+    throw err;
+  }
+}
+
 async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
@@ -305,36 +358,85 @@ async function startServer() {
       : '';
 
     let clientDisconnected = false;
-    req.on('close', () => {
-      clientDisconnected = true;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+      }
     });
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
+    res.write(': connected\n\n');
+
+    const fullSystemInstruction =
+      SYSTEM_INSTRUCTION + profileContext + reminderContext + quickInstruction;
+
+    let emittedAny = false;
+    const streamWithModel = async (
+      model: string,
+      firstByteTimeoutMs: number
+    ): Promise<void> => {
+      const stream = await withTimeout(
+        ai.models.generateContentStream({
+          model,
+          contents,
+          config: { systemInstruction: fullSystemInstruction },
+        }),
+        firstByteTimeoutMs,
+        `${model} stream open`
+      );
+
+      const iterator = stream[Symbol.asyncIterator]();
+      const firstResult = await withTimeout(
+        iterator.next(),
+        firstByteTimeoutMs,
+        `${model} first chunk`
+      );
+
+      if (!firstResult.done) {
+        const text = (firstResult.value as GenerateContentResponse).text ?? '';
+        if (text && !clientDisconnected) {
+          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          emittedAny = true;
+        }
+      }
+
+      while (!firstResult.done) {
+        if (clientDisconnected) break;
+        const nextResult = await iterator.next();
+        if (nextResult.done) break;
+        const text = (nextResult.value as GenerateContentResponse).text ?? '';
+        if (text && !clientDisconnected) {
+          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+          emittedAny = true;
+        }
+      }
+    };
 
     try {
-      const selectedModel = quickMode ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
-      const stream = await ai.models.generateContentStream({
-        model: selectedModel,
-        contents,
-        config: {
-          systemInstruction:
-            SYSTEM_INSTRUCTION + profileContext + reminderContext + quickInstruction,
-        },
-      });
-
-      for await (const chunk of stream) {
-        if (clientDisconnected) break;
-        const c = chunk as GenerateContentResponse;
-        const text = c.text ?? '';
-        if (text) {
-          res.write(`data: ${JSON.stringify({ text })}\n\n`);
+      if (quickMode) {
+        await streamWithModel('gemini-3.5-flash-lite', 25000);
+      } else {
+        try {
+          await streamWithModel('gemini-4-hydrogen', 10000);
+        } catch (primaryErr) {
+          if (clientDisconnected || emittedAny) throw primaryErr;
+          console.warn(
+            'gemini-4-hydrogen unavailable/slow, falling back to gemini-3.5-flash-lite:',
+            primaryErr instanceof Error ? primaryErr.message : primaryErr
+          );
+          await streamWithModel('gemini-3.5-flash-lite', 25000);
         }
       }
 
       if (!clientDisconnected) {
+        if (!emittedAny) {
+          res.write(
+            `data: ${JSON.stringify({ error: 'No response was returned. Please try again.' })}\n\n`
+          );
+        }
         res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
         res.end();
       }
@@ -489,8 +591,7 @@ async function startServer() {
       : 'Write the exam in the same language as the topic/context.';
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFallback(ai, {
         contents: `Create a high-yield practice exam on "${topic}" with exactly ${count} questions.${contextPart}
 
 Requirements:
@@ -582,8 +683,7 @@ Student Answer: ${q.userAnswer.trim() || '(No answer provided)'}`
           )
           .join('\n\n');
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const response = await generateWithFallback(ai, {
           contents: `Evaluate each student short-answer response fairly for an exam on "${body.topic || 'General'}". Mark isCorrect true if the student demonstrates accurate core understanding even with different wording. Provide a brief, encouraging explanation or correction in the same language as the question.\n\n${gradePrompt}`,
           config: {
             responseMimeType: 'application/json',
@@ -700,8 +800,7 @@ Student Answer: ${q.userAnswer.trim() || '(No answer provided)'}`
 
     try {
       if (format === 'xlsx') {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const response = await generateWithFallback(ai, {
           contents: `Convert the following content into a clean, well-structured spreadsheet workbook for Excel / Google Sheets.
 - Extract any tables, schedules, study plans, budgets, comparisons, or key-value items into structured columns and rows.
 - Include real Excel formulas (starting with "=", such as "=SUM(B2:B5)" or "=AVERAGE(C2:C5)") in summary rows or calculated columns whenever numeric values are present.
@@ -733,8 +832,7 @@ Student Answer: ${q.userAnswer.trim() || '(No answer provided)'}`
         return;
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFallback(ai, {
         contents: `Convert the following content into a clean, well-paced PowerPoint slide deck (4 to 8 slides).
 - First slide info goes in deckTitle and deckSubtitle.
 - Each content slide has a concise title and 3 to 5 clear, scannable bullet points (under 18 words each).
@@ -829,8 +927,7 @@ Rules:
     });
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFallback(ai, {
         contents: [{ role: 'user', parts }],
         config: {
           responseMimeType: 'application/json',
@@ -911,8 +1008,7 @@ Rules:
     const viewBox = viewBoxMap[aspectRatio] ?? '0 0 800 800';
 
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithFallback(ai, {
         contents: `You are creating an educational vector study visual in SVG format for a student.
 
 User request: "${rawPrompt}"
@@ -985,6 +1081,28 @@ OTHERWISE — GENERATE EDUCATIONAL VISUAL:
       res.status(500).json({ error: formatFriendlyError(error) });
     }
   });
+
+  app.use(
+    (
+      err: { status?: number; type?: string; message?: string },
+      _req: Request,
+      res: Response,
+      next: NextFunction
+    ) => {
+      if (err?.type === 'entity.too.large' || err?.status === 413) {
+        res.status(413).json({
+          error:
+            'The uploaded file is too large. Please try a smaller image or PDF.',
+        });
+        return;
+      }
+      if (err instanceof SyntaxError) {
+        res.status(400).json({ error: 'Invalid request payload.' });
+        return;
+      }
+      next(err);
+    }
+  );
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

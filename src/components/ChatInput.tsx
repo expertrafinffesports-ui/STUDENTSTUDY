@@ -77,6 +77,62 @@ export function ChatInput({
     };
   }, []);
 
+  const compressImageToBase64 = (
+    file: File
+  ): Promise<{ mimeType: string; dataBase64: string; sizeBytes: number }> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('File read error'));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        const img = new window.Image();
+        img.onerror = () => {
+          resolve({
+            mimeType: file.type,
+            dataBase64: dataUrl.split(',')[1] || '',
+            sizeBytes: file.size,
+          });
+        };
+        img.onload = () => {
+          const maxDim = 1600;
+          const needsResize = img.width > maxDim || img.height > maxDim;
+          if (!needsResize && file.size <= 700_000) {
+            resolve({
+              mimeType: file.type,
+              dataBase64: dataUrl.split(',')[1] || '',
+              sizeBytes: file.size,
+            });
+            return;
+          }
+          const scale = needsResize
+            ? Math.min(maxDim / img.width, maxDim / img.height)
+            : 1;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve({
+              mimeType: file.type,
+              dataBase64: dataUrl.split(',')[1] || '',
+              sizeBytes: file.size,
+            });
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const compressedUrl = canvas.toDataURL('image/jpeg', 0.85);
+          const b64 = compressedUrl.split(',')[1] || '';
+          resolve({
+            mimeType: 'image/jpeg',
+            dataBase64: b64,
+            sizeBytes: Math.round((b64.length * 3) / 4),
+          });
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+
   const handleFileChange = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setInputError(null);
@@ -89,28 +145,46 @@ export function ChatInput({
         setInputError('Only images (PNG/JPG/WebP) and PDF files are supported.');
         continue;
       }
-      if (file.size > 10 * 1024 * 1024) {
-        setInputError(`${file.name} is over 10 MB. Please choose a smaller file.`);
+      if (file.size > 15 * 1024 * 1024) {
+        setInputError(`${file.name} is over 15 MB. Please choose a smaller file.`);
         continue;
       }
 
-      const dataBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const res = String(reader.result || '');
-          resolve(res.split(',')[1] || '');
-        };
-        reader.onerror = () => reject(new Error('File read error'));
-        reader.readAsDataURL(file);
-      });
-
-      onAddAttachment({
-        id: createId(),
-        name: file.name,
-        mimeType: file.type,
-        dataBase64,
-        sizeBytes: file.size,
-      });
+      try {
+        if (file.type.startsWith('image/')) {
+          const compressed = await compressImageToBase64(file);
+          onAddAttachment({
+            id: createId(),
+            name: file.name,
+            mimeType: compressed.mimeType,
+            dataBase64: compressed.dataBase64,
+            sizeBytes: compressed.sizeBytes,
+          });
+        } else {
+          if (file.size > 8 * 1024 * 1024) {
+            setInputError(`${file.name} is over 8 MB. Please upload a smaller PDF.`);
+            continue;
+          }
+          const dataBase64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const res = String(reader.result || '');
+              resolve(res.split(',')[1] || '');
+            };
+            reader.onerror = () => reject(new Error('File read error'));
+            reader.readAsDataURL(file);
+          });
+          onAddAttachment({
+            id: createId(),
+            name: file.name,
+            mimeType: file.type,
+            dataBase64,
+            sizeBytes: file.size,
+          });
+        }
+      } catch {
+        setInputError(`Could not read ${file.name}. Please try another file.`);
+      }
     }
 
     if (fileInputRef.current) {

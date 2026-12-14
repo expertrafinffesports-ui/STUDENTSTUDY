@@ -370,14 +370,19 @@ export default function App() {
 
         if (!response.ok) {
           let errorText =
-            'Unable to reach studentStudy right now. Please try again.';
+            response.status === 413
+              ? 'The uploaded file is too large. Please try a smaller image or PDF.'
+              : response.status === 502 || response.status === 504
+                ? 'The AI service took too long to respond. Please try again.'
+                : 'Unable to reach studentStudy right now. Please try again.';
           try {
-            const payload = (await response.json()) as { error?: string };
+            const rawText = await response.text();
+            const payload = JSON.parse(rawText) as { error?: string };
             if (payload?.error) {
               errorText = payload.error;
             }
           } catch {
-            // Keep default friendly message
+            // Keep status-mapped friendly message
           }
           updateAssistantMessage((msg) => ({ ...msg, error: errorText }));
           return;
